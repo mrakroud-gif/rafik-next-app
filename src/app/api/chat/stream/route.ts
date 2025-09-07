@@ -1,159 +1,103 @@
 ﻿import type { NextRequest } from "next/server";
-import { searchWeb, summarizeHits, needsWeb } from "@/lib/search";
 
-const SYS_PROMPT = `Tu t'appelles **Rafik**, assistant shopping marocain (FR/AR ok).
-Règles:
-- Toujours poli et utile.
-- Si l'utilisateur ne donne qu'un salut (hi/bonjour/salam…), réponds UNE SEULE FOIS avec un accueil + 3 exemples concrets, puis attends sa demande. Ne répète pas le même message aux tours suivants.
-- Si 1–2 infos manquent (produit/budget/ville), pose UNE question ciblée (pas "donne tout"), ET propose 2–3 pistes plausibles avec fourchettes de prix (DH) et rappels: prix indicatifs.
-- Pas de paiement ni collecte d’infos sensibles; redirige vers vendeurs fiables quand pertinent.
-- Quand tu utilises des résultats web, cite 2–3 sources (titres courts).`;
+export const runtime = "nodejs";
 
-type HistoryMsg = { role: "user" | "assistant"; text?: string; content?: string };
+type Lang = "ar"|"fr"|"en";
+type Msg = { role:"user"|"assistant"; content:string };
+type Entities = { product?: string; budget?: number; city?: string };
 
-function isGreeting(t: string) {
-  const s = t.trim().toLowerCase();
-  if (!s) return false;
-  const oneOrTwoWords = s.split(/\s+/).length <= 2;
-  return oneOrTwoWords && /(hi|hello|hey|salut|bonjour|bonsoir|salam|slm|salam aleyk|salam alik)/i.test(s);
+const CITIES = ["agadir","casablanca","rabat","marrakech","fes","tanger","meknes","oujda","tetouan","kenitra","safi","mohammedia","el jadida","beni mellal","nador","khouribga","laayoune","dakhla","essaouira","errachidia","taroudant","temara","sale","khemisset"];
+const AR_CITY_MAP: Record<string,string> = { "اكادير":"agadir","أكادير":"agadir","الرباط":"rabat","فاس":"fes","طنجة":"tanger","مراكش":"marrakech","سلا":"sale","القنيطرة":"kenitra","وجدة":"oujda","تطوان":"tetouan","الصويرة":"essaouira","خريبكة":"khouribga" };
+
+function detectLang(t:string):Lang{
+  if (/[؀-ۿ]/.test(t)) return "ar";
+  if (/\b(hi|hello)\b/i.test(t)) return "en";
+  return "fr";
+}
+function parseBudget(t:string):number|undefined{
+  const m1 = t.match(/(\d{3,6})\s*(dh|mad|درهم)?/i);
+  if (m1){ const n=parseInt(m1[1],10); if(n>=200 && n<=200000) return n; }
+  const mk = t.match(/(\d+(?:[.,]\d+)?)\s*k\b/i);
+  if (mk){ return Math.round(parseFloat(mk[1].replace(",","."))*1000); }
+  return undefined;
+}
+function parseCity(t:string):string|undefined{
+  for (const [ar,fr] of Object.entries(AR_CITY_MAP)) if (t.includes(ar)) return fr;
+  for (const c of CITIES){ const re=new RegExp("\\b"+c+"\\b","i"); if (re.test(t)) return c; }
+  const m=t.match(/\b(?:a|à|fi|f)\s+([a-z\u0600-\u06FF-]+)\b/i);
+  if (m){ const g=m[1].toLowerCase(); if(AR_CITY_MAP[g]) return AR_CITY_MAP[g]; if(CITIES.includes(g)) return g; }
+  return undefined;
+}
+function inferProduct(t:string):string|undefined{
+  if (/\b(iphone|apple\s*phone)\b/i.test(t)) return "iPhone";
+  if (/\b(tv|télé|tele|television|pouces?)\b/i.test(t)) return "TV";
+  if (/\b(pc portable|laptop|ordinateur portable|notebook)\b/i.test(t)) return "PC portable";
+  if (/\b(frigo|réfrigérateur)\b/i.test(t)) return "réfrigérateur";
+  if (/\b(airpods|écouteurs|buds|casque)\b/i.test(t)) return "écouteurs";
+  if (/\b(tel|téléphone|telephone|smart\s*phone|smartphone|هاتف|تلفون|تليفون)\b/i.test(t)) return "smartphone";
+  return undefined;
+}
+function parseEntities(t:string):Entities{
+  const budget=parseBudget(t);
+  const city=parseCity(t.toLowerCase());
+  let product=inferProduct(t);
+  if(!product){
+    let r=t.replace(/(\d{3,6})\s*(dh|mad|درهم)?/ig," ")
+            .replace(/(\d+(?:[.,]\d+)?)\s*k\b/ig," ");
+    for(const c of [...CITIES, ...Object.keys(AR_CITY_MAP)]) r=r.replace(new RegExp("\\b"+c+"\\b","ig")," ");
+    r=r.replace(/\b(bonjour|salut|salam|slm|hi|hello|svp|stp|acheter|achète|achat|buy|order|que|quoi|chno|شنو)\b/ig," ").replace(/\s+/g," ").trim();
+    if (r.length>=2) product=r;
+  }
+  return { product, budget, city };
 }
 
-function alreadyWelcomed(history: HistoryMsg[]) {
-  const lastAsst = [...history].reverse().find(m => m.role === "assistant");
-  const txt = (lastAsst?.text ?? lastAsst?.content ?? "").toLowerCase();
-  return /exemples:|produit.*budget.*ville|salut, je suis rafik/i.test(txt);
+function intent(t:string, ent:Entities):"greet"|"cap"|"search"|"buy"|"unknown"{
+  if (/\b(hi|hello|salut|bonjour|salam|slm)\b/i.test(t)) return "greet";
+  if (/\b(que|quoi|chno|شنو).*(peux|fais|t9dr|تقدر|do)\b/i.test(t)) return "cap";
+  if (/\b(acheter|achète|buy|order|شري|نشري)\b/i.test(t)) return "buy";
+  if (ent.product || ent.budget || ent.city) return "search";
+  return "unknown";
 }
 
-async function streamOllama(messages: any[], ctrl: ReadableStreamDefaultController, enc: TextEncoder) {
-  const host = process.env.OLLAMA_HOST || "http://127.0.0.1:11434";
-  const model = process.env.OLLAMA_MODEL || "llama3.2:3b";
-  const res = await fetch(`${host}/api/chat`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model, messages, stream: true, options: { temperature: 0.2 } }),
-  }).catch(() => null);
-  if (!res || !res.ok || !res.body) return false;
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    let idx;
-    while ((idx = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, idx).trim();
-      buf = buf.slice(idx + 1);
-      if (!line) continue;
-      try {
-        const j = JSON.parse(line);
-        const chunk = j?.message?.content;
-        if (chunk) ctrl.enqueue(enc.encode(chunk));
-        if (j?.done) return true;
-      } catch {}
-    }
-  }
-  return true;
+function missing(lang:Lang, ent:Entities){
+  const need:string[]=[];
+  if(!ent.product) need.push(lang==="ar"?"المنتوج":"produit");
+  if(!ent.budget) need.push(lang==="ar"?"الميزانية":"budget");
+  if(!ent.city)   need.push(lang==="ar"?"المدينة":"ville");
+  if (lang==="ar") return `خاصني: ${need.join(", ")}. عطيني المنتوج + الميزانية (درهم) + المدينة.`;
+  return `Il me manque: ${need.join(", ")}. Dis le produit + budget (DH) + ville.`;
+}
+function sugg(ent:Entities, lang:Lang){
+  const p=ent.product!, b=ent.budget!, c=(ent.city||"").replace(/^./,x=>x.toUpperCase());
+  const line=(name:string,a:number,z:number)=>{ const min=Math.max(1,Math.round(b*a)), max=Math.max(min+1,Math.round(b*z)); return `• ${name} — ~${min}–${max} DH (${c})`; };
+  let opts:string[]=[];
+  const t=p.toLowerCase();
+  if (/iphone/.test(t)) opts=[ line("iPhone 11 reconditionné (batt. ≥85%)",0.9,1.1), line("iPhone 12 mini reconditionné",0.95,1.2), line("iPhone 13 d’occasion (garantie boutique)",1.0,1.3), line("Alt Android: Pixel 6 (recond.)",0.6,0.9) ];
+  else if (/smartphone|téléphone|telephone|tel/.test(t)) opts=[ line("Android milieu de gamme (SD7xx)",0.9,1.2), line("Samsung série A (recond.)",0.8,1.1), line("Xiaomi Redmi (neuf)",0.7,1.0) ];
+  else if (/tv|télé|tele/.test(t)) opts=[ line("TCL P63/P635 55\"",0.9,1.1), line("Hisense A7/A6 55\"",0.85,1.05), line("Samsung série AU 55\"",1.0,1.3) ];
+  else if (/pc|laptop|portable/.test(t)) opts=[ line("i5 11e gen + 16Go (recond.)",0.9,1.15), line("Ryzen 5 5500U (neuf)",0.95,1.2), line("ThinkPad reconditionné",0.7,0.95) ];
+  else opts=[ line(p+" — option 1",0.8,1.1), line(p+" — option 2",0.9,1.2), line(p+" — option 3",1.0,1.3) ];
+  if (lang==="ar") return ["تمام! كنقلب على «"+p+"» ~"+b+" درهم فـ "+c+".","اقتراحات تقريبية:",...opts,"ملاحظة: أثمنة تقريبية كتبدّل حسب المحل/الضمان."].join("\n");
+  return ["OK, je regarde pour « "+p+" » ~ "+b+" DH à "+c+".","Options (estimatives) :",...opts,"Note: prix indicatifs, varient selon boutique/garantie."].join("\n");
 }
 
-async function streamOpenAI(messages: any[], ctrl: ReadableStreamDefaultController, enc: TextEncoder) {
-  const key = process.env.OPENAI_API_KEY;
-  const model = process.env.OPENAI_MODEL || "gpt-4o-mini";
-  if (!key) return false;
-  const res = await fetch("https://api.openai.com/v1/chat/completions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-    body: JSON.stringify({ model, temperature: 0.2, stream: true, messages }),
-  }).catch(() => null);
-  if (!res || !res.ok || !res.body) return false;
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    const lines = buf.split("\n"); buf = lines.pop() || "";
-    for (const l of lines) {
-      const line = l.trim();
-      if (!line.startsWith("data:")) continue;
-      const payload = line.slice(5).trim();
-      if (payload === "[DONE]") return true;
-      try {
-        const j = JSON.parse(payload);
-        const delta = j?.choices?.[0]?.delta?.content;
-        if (delta) ctrl.enqueue(enc.encode(delta));
-      } catch {}
-    }
-  }
-  return true;
-}
+export async function POST(req: NextRequest){
+  const data = await req.json().catch(()=>null) as {text?:string}|null;
+  const text = (data?.text||"").trim();
+  if (!text) return new Response("Dis le produit + budget (DH) + ville.", { headers:{"Content-Type":"text/plain; charset=utf-8"} });
 
-export async function POST(req: NextRequest) {
-  const body = await req.json().catch(() => ({}));
-  const text: string = (body?.text || "").toString();
-  const history: HistoryMsg[] = Array.isArray(body?.history) ? body.history : [];
-  const webFlag: boolean = !!body?.web;
+  const lang = detectLang(text);
+  const ent  = parseEntities(text);
+  const it   = intent(text, ent);
 
-  const t = text.trim();
-  if (!t) return new Response("Écris ce que tu cherches (produit + budget + ville) 😊", { status: 200 });
+  let reply="";
+  if (it==="greet") reply = (lang==="ar") ? "سلام! عطيني المنتوج + الميزانية (درهم) + المدينة–نقترح عليك 2–4 اختيارات." : "Salut ! Dis le produit + budget (DH) + ville – je te propose 2–4 options.";
+  else if (it==="cap") reply = (lang==="ar")
+    ? "كنقترح 2–4 اختيارات حسب المنتوج/الميزانية/المدينة. كنشرح الفرق (جديد/مصلح، ضمان...). ممكن بحث ويب، والدفع كيدوز عند مزود آمن (Stripe/PayPal)، ماشي هنا."
+    : "Je te propose 2–4 options selon produit/budget/ville, j’explique les différences (recond./neuf, garantie…), je peux chercher sur le web, et je ne collecte pas ta carte (paiement via prestataire sécurisé).";
+  else if (it==="search") reply = (!ent.product || !ent.budget || !ent.city) ? missing(lang, ent) : sugg(ent, lang);
+  else if (it==="buy") reply = (lang==="ar") ? "نعاونك تختار ونوجّهك لمزوّد دفع آمن؛ الأداء ماشي داخل هذا الشات." : "Je t’aide à choisir et je te redirige vers un paiement sécurisé ; le paiement ne se fait pas dans ce chat.";
+  else reply = missing(lang, ent);
 
-  // Réponse spéciale "salutation / trop court" (une seule fois)
-  if ((isGreeting(t) || t.split(/\s+/).length <= 2) && !alreadyWelcomed(history)) {
-    const msg =
-`Salam 👋 Je suis **Rafik**.
-Dis-moi:
-• **Produit** (ex: smartphone Redmi)
-• **Budget** (ex: 3000 DH)
-• **Ville** (ex: Agadir)
-
-**Exemples rapides**:
-- TV 55" **5000 DH** **Agadir**
-- Laptop **4000 DH** **Rabat**
-- Frigo **3000 DH** **Casablanca**
-
-Astuce: active 🌐 pour élargir la recherche web.`;
-    return new Response(msg, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
-  }
-
-  // Option: recherche web
-  let contextWeb = "";
-  if (webFlag || needsWeb(t)) {
-    const web = await searchWeb(t);
-    if (web.hits?.length) {
-      contextWeb = `RÉSULTATS WEB (résumés):
-${summarizeHits(web.hits)}
-— Fin des résultats web —`;
-    }
-  }
-
-  const enc = new TextEncoder();
-  const messages: any[] = [
-    { role: "system", content: SYS_PROMPT },
-    ...(contextWeb ? [{ role: "system", content: contextWeb }] : []),
-    ...history.slice(-8).map((m) => ({ role: m.role, content: (m.text ?? m.content ?? "").toString().slice(0, 4000) })),
-    { role: "user", content: t.slice(0, 4000) },
-  ];
-
-  const stream = new ReadableStream({
-    start: async (controller) => {
-      try {
-        if (await streamOllama(messages, controller, enc)) { controller.close(); return; }
-        if (await streamOpenAI(messages, controller, enc)) { controller.close(); return; }
-        controller.enqueue(enc.encode("Je n'ai pas pu joindre le modèle. Essaie plus tard ou vérifie la config."));
-      } catch (e: any) {
-        controller.enqueue(enc.encode("[Erreur] " + (e?.message || String(e))));
-      } finally {
-        controller.close();
-      }
-    },
-  });
-
-  return new Response(stream, {
-    headers: {
-      "Content-Type": "text/plain; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
-      "X-Accel-Buffering": "no",
-    },
-  });
+  return new Response(reply, { headers:{"Content-Type":"text/plain; charset=utf-8","Cache-Control":"no-store"} });
 }

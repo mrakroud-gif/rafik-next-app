@@ -1,33 +1,25 @@
-﻿"use client";
+﻿import Image from "next/image";
 import Link from "next/link";
 
-export default function HomePage(){
+export default function Home() {
   return (
-    <section className="grid place-items-center gap-8 py-16">
-      <div className="flex flex-col items-center gap-4">
-        <div className="relative">
-          <div className="absolute inset-0 blur-3xl opacity-30 rounded-full"
-               style={{background:"radial-gradient(60% 60% at 50% 50%, #7c3aed 0%, #22d3ee 100%)"}}/>
-          <img
-            src="/rafik-logo.svg"
-            alt="Rafik"
-            width={120}
-            height={120}
-            className="relative h-28 w-28 rounded-2xl ring-4 ring-white/40 shadow-2xl bg-[#0a0f1e] p-2 animate-pulse"
-          />
-        </div>
-        <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
-          Bienvenue chez <span className="bg-clip-text text-transparent bg-gradient-to-r from-violet-400 to-cyan-300">Rafik</span>
+    <section className="grid md:grid-cols-2 gap-8 items-center">
+      <div className="space-y-5">
+        <h1 className="text-4xl md:text-5xl font-bold leading-tight">
+          Bienvenue dans <span className="neon-text">l’univers Rafik</span>
         </h1>
-        <p className="text-white/70 text-center max-w-xl">
-          Dis-moi le <b>produit</b>, ton <b>budget (DH)</b> et ta <b>ville</b>. Je te propose 2–4 options concrètes.
+        <p className="text-[--muted] text-lg">
+          Dis-moi le <b>produit</b>, ton <b>budget</b> (DH) et ta <b>ville</b>.
+          Je te sors 2–4 options concrètes — sans jamais te demander de carte bancaire.
         </p>
+        <div className="flex gap-3">
+          <Link href="/chat" className="btn btn-primary">Démarrer le chat</Link>
+          <Link href="/favoris" className="btn btn-ghost">Voir mes favoris</Link>
+        </div>
       </div>
 
-      <div className="flex flex-wrap items-center justify-center gap-3">
-        <Link href="/chat" className="btn btn-primary">Commencer le chat</Link>
-        <Link href="/profil" className="btn btn-outline">Profil</Link>
-        <Link href="/login" className="btn btn-outline">Connexion</Link>
+      <div className="glass p-6 grid place-items-center">
+        <Image src="/rafik-logo.png" alt="Rafik" width={280} height={280} className="rounded-xl" />
       </div>
     </section>
   );
